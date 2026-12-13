@@ -1,17 +1,21 @@
 """Synthetic par yield curve from the calibrated z-spread, over the real gilt market.
 
-    python bond_management/scripts/generate_graph.py
+Library half of the old `graph` command, folded into the live report
+(live_report.py): build() loads nothing itself — it calibrates the z-spread
+curve on the prices and bonds it is handed, draws the chart and saves it as
+screens/par_yield_curve_YYYYMMDD.png (also embedded in the report HTML), and
+hands back the figure plus a fit summary for the page.
 
-Loads the latest feed and DMO inventory (load_data), calibrates the z-spread
-curve on it (zspread.fit, the eight DEFAULT_TENORS pillars — residuals weighted
-by a normal law around par, price_weight, so deep-discount gilts such as TG61
-trade on tax rather than yield and barely move the curve; gilts maturing
-within MIN_LIFE_DAYS, a month, are left out), then prices a grid of synthetic
-par gilts under that curve: semi-annual coupon, settlement mid-period (one
-coupon behind, so accrued is a quarter's coupon), and the coupon solving clean
-price = 100 — that coupon is the synthetic par yield. The grid runs 0.25y to
-50.25y in six-month steps, wider than the pillars, so the stretch below 0.5y
-and above 50y is the curve's flat extrapolation and is drawn dashed.
+It calibrates the z-spread curve on the eight DEFAULT_TENORS pillars
+(residuals weighted by a normal law around par, price_weight, so
+deep-discount gilts such as TG61 trade on tax rather than yield and barely
+move the curve; gilts maturing within MIN_LIFE_DAYS, a month, are left out),
+then prices a grid of synthetic par gilts under that curve: semi-annual
+coupon, settlement mid-period (one coupon behind, so accrued is a quarter's
+coupon), and the coupon solving clean price = 100 — that coupon is the
+synthetic par yield. The grid runs 0.25y to 50.25y in six-month steps, wider
+than the pillars, so the stretch below 0.5y and above 50y is the curve's
+flat extrapolation and is drawn dashed.
 
 Every priced conventional gilt joins the same picture as its semi-annual yield
 to maturity against years to redemption — again dropping the ones maturing
@@ -24,7 +28,8 @@ is coupon-weighted, their YTM is redemption-weighted. Relative value still
 reads off the chart: a gilt above the par curve yields more than a synthetic
 par bond of that maturity, one below it yields less.
 
-Writes screens/par_yield_curve_YYYYMMDD.png (feed date) and shows the plot.
+Writes screens/par_yield_curve_YYYYMMDD.png (feed date) and returns the
+figure for the report page.
 """
 
 import datetime as dt
@@ -34,8 +39,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from bond_management import load_data
-from bond_management.core.dates import as_naive, next_business_day
 from bond_management.core.pricing import accrued, yield_from_price
 from bond_management.core.zspread import (
     DEFAULT_TENORS,
@@ -151,7 +154,7 @@ def axis_range(par, gilts):
 
 
 def plot(par, gilts, settle, feed_day, path):
-    """Draw the par curve, the pillars and the market, save the figure, show it."""
+    """Draw the par curve, the pillars and the market, save the figure, return it."""
     ymin, ymax, xmax = axis_range(par, gilts)
     inside = par[par["years"].between(min(DEFAULT_TENORS), max(DEFAULT_TENORS))]
     short = par[par["years"] <= inside["years"].min()]
@@ -239,7 +242,7 @@ def plot(par, gilts, settle, feed_day, path):
     ax.set_xlabel("Years to redemption")
     ax.set_ylabel("Yield, % (semi-annual)")
     ax.set_title(
-        f"UK gilts: synthetic par yield curve vs the market — feed {feed_day:%d/%m/%Y} close, "
+        f"UK gilts: synthetic par yield curve vs the market — feed {feed_day:%d/%m/%Y} intraday snapshot, "
         f"settlement {settle:%d/%m/%Y}"
     )
     ax.grid(True, alpha=0.3)
@@ -257,19 +260,21 @@ def plot(par, gilts, settle, feed_day, path):
     )
     fig.savefig(path, dpi=150)
     print(f"wrote {path}")
-    plt.show()
+    return fig
 
 
-def main():
-    prices, bonds = load_data()
-    feed_day = as_naive(prices["as_of"].iloc[0]).date()
-    settle = next_business_day(feed_day)
+def build(prices, bonds, feed_day, settle, out_dir=OUT_DIR):
+    """Fit the curve and save the chart: (figure, fit summary for the report).
+
+    The summary carries the PNG path plus the fit's pillars, residual spread
+    and lightest weights — everything the live report's fit section shows.
+    """
     values, report = fit(prices, bonds)
     residuals = report.set_index("isin")["residual_bp"]
     par = par_curve(settle, DEFAULT_TENORS, values)
     gilts = gilt_yields(prices, bonds, settle, residuals)
 
-    print(f"feed {feed_day:%d/%m/%Y} close, settlement T+1 = {settle:%d/%m/%Y}")
+    print(f"feed {feed_day:%d/%m/%Y} intraday snapshot, settlement T+1 = {settle:%d/%m/%Y}")
     print(
         "z-spread pillars: "
         + ", ".join(f"{t:g}y {v * 100:.2f}%" for t, v in zip(DEFAULT_TENORS, values))
@@ -289,10 +294,17 @@ def main():
         f"{report['residual_bp'].abs().max():.0f}bp"
     )
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    path = OUT_DIR / f"par_yield_curve_{feed_day:%Y%m%d}.png"
-    plot(par, gilts, settle, feed_day, path)
-
-
-if __name__ == "__main__":
-    main()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"par_yield_curve_{feed_day:%Y%m%d}.png"
+    fig = plot(par, gilts, settle, feed_day, path)
+    summary = {
+        "png": path,
+        "pillars": list(zip(DEFAULT_TENORS, values)),
+        "residual_median": float(report["residual_bp"].abs().median()),
+        "residual_max": float(report["residual_bp"].abs().max()),
+        "fitted": len(report),
+        "lightest": [
+            (r.tidm, float(r.weight)) for r in report.nsmallest(4, "weight").itertuples()
+        ],
+    }
+    return fig, summary

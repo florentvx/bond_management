@@ -5,19 +5,30 @@
 Credentials come from the environment (`IBKR_TOKEN`, `IBKR_QUERY_ID`), falling back
 to the gitignored `secrets/ibkr.env` key=value file at the repo root.
 
-Every run reconciles the statement's trades into screens/ibkr_trades.csv: rows
-already in the file are matched on the trade's identity fields (account,
-date-time, symbol, side, quantity, price), disagreeing values are reported and
-refreshed from the broker, trades the statement no longer carries (short query
-window) are kept, and unseen trades are appended.
+Every run looks for today's raw positions cache first — screens/ibkr_positions_
+YYYYMMDD.csv. If it is there, no request is sent to IBKR and there is no
+statement to reconcile from; delete the file to force a refetch. Otherwise the
+statement is fetched and:
 
-It then prints the portfolio decomposed into zero-coupon bonds and copies it
-to the clipboard, never to screens/: every coupon and the redemption of every
-holding becomes a zero coupon — one row per payment date with the amount due,
-its pv on the fitted curve alone (z-spread 0), its market pv with the gilt's
-z-spread, and that z-spread. Flows sharing a payment date are merged: amounts,
-curve pvs and market pvs are summed, then a single z-spread is bisected so the
-merged amount, discounted at the fitted curve, reproduces the summed pv.
+- its trades are reconciled into screens/ibkr_trades.csv: rows already in the
+  file are matched on the trade's identity fields (account, date-time, symbol,
+  side, quantity, price), disagreeing values are reported and refreshed from the
+  broker, trades the statement no longer carries (short query window) are kept,
+  and unseen trades are appended;
+- its CashTransaction rows are merged into screens/ibkr_cash.csv the same way,
+  so coupons collected accumulate across statement windows;
+- its OpenPosition rows are dumped raw — every attribute exactly as downloaded,
+  nothing pre-derived — to today's positions cache, written last so a crashed
+  run never leaves a positions file without its ledger merges.
+
+Every run — cached or fetched — then rebuilds screens/ibkr_positions_report_
+YYYYMMDD.html against the fresh price feed: one row per held bond (notional,
+cost, clean price, accrued, coupons collected, total PnL =
+(clean + accrued) x notional/100 - cost + coupons) plus footnotes for what
+could not be priced or costed. Nothing goes to the clipboard.
+
+The zero-coupon portfolio table is parked for now: `zero_coupon_table` and
+`show` stay in this module with their tests, but `main()` no longer calls them.
 """
 
 import datetime as dt
@@ -35,11 +46,26 @@ from bond_management import load_data
 from bond_management.core.dates import as_naive, next_business_day
 from bond_management.core.pricing import BRACKET, TOL, YEAR, accrued, cashflows
 from bond_management.core.zspread import DEFAULT_TENORS, fit, residual_zspread, z_at
+from bond_management.scripts import report_html
 
 BASE = "https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService"
 SECRETS_FILE = Path(__file__).resolve().parents[2] / "secrets" / "ibkr.env"
-OUT_FILE = Path("screens") / "ibkr_trades.csv"
+SCREENS = Path("screens")
+OUT_FILE = SCREENS / "ibkr_trades.csv"
+CASH_FILE = SCREENS / "ibkr_cash.csv"
 KEY_FIELDS = ["accountId", "dateTime", "symbol", "buySell", "quantity", "tradePrice"]
+CASH_KEY_FIELDS = ["accountId", "dateTime", "symbol", "type", "amount"]
+REPORT_COLUMNS = [
+    "symbol",
+    "isin",
+    "notional",
+    "cost",
+    "clean_price",
+    "accrued",
+    "market_value",
+    "coupons_collected",
+    "pnl",
+]
 TABLE_COLUMNS = ["payment_date", "amount", "curve_pv", "pv", "zspread_bp"]
 POLL_ATTEMPTS = 10
 POLL_SECONDS = 5
@@ -96,55 +122,124 @@ def trade_records(root):
     return records
 
 
-def update_history(trades, path=OUT_FILE):
-    """Merge `trades` into the CSV history at `path`, oldest first.
+def cash_records(root):
+    """The statement's CashTransaction elements as dicts, checked like trades.
 
-    Rows already there are matched on KEY_FIELDS: values that disagree with the
-    broker are printed and replaced, trades missing from the statement are kept
-    (it only covers its configured query window), unseen trades are appended.
-    Columns absent from an existing file are left blank on its old rows.
+    A statement with no Cash Transactions (the Flex query's checkbox off) is
+    an empty list, not an error: the report then footnotes that coupons
+    collected cannot be known.
+    """
+    records = [dict(c.attrib) for c in root.iter("CashTransaction")]
+    for r in records:
+        missing = [f for f in CASH_KEY_FIELDS if f not in r]
+        if missing:
+            raise RuntimeError(f"cash {r.get('symbol', '?')} lacks fields {missing}")
+    return records
+
+
+def merge_ledger(fresh, path, key_fields):
+    """Merge the record dicts `fresh` into the CSV ledger at `path`, oldest first.
+
+    Rows already there are matched on `key_fields`: values that disagree with
+    the broker are printed and replaced, rows missing from the statement are
+    kept (it only covers its configured query window), unseen rows are
+    appended. Columns absent from an existing file are left blank on its old
+    rows. The file is written atomically, and only when something changed.
     Returns (checked, refreshed, added).
     """
     path = Path(path)
-    fresh = pd.DataFrame(trades).fillna("").astype(str)
+    fresh = pd.DataFrame(fresh).fillna("").astype(str)
     old = (
         pd.read_csv(path, dtype=str, keep_default_na=False)
         if path.exists()
-        else pd.DataFrame(columns=KEY_FIELDS)
+        else pd.DataFrame(columns=key_fields)
     )
     file_cols = list(old.columns)
-    cols = KEY_FIELDS + sorted((set(fresh.columns) | set(old.columns)) - set(KEY_FIELDS))
+    cols = key_fields + sorted((set(fresh.columns) | set(old.columns)) - set(key_fields))
     fresh = fresh.reindex(columns=cols).fillna("")
     old = old.reindex(columns=cols).fillna("")
 
     rows = old.to_dict("records")
-    index = {tuple(r[f] for f in KEY_FIELDS): i for i, r in enumerate(rows)}
-    comparable = [c for c in file_cols if c not in KEY_FIELDS]
+    index = {tuple(r[f] for f in key_fields): i for i, r in enumerate(rows)}
+    comparable = [c for c in file_cols if c not in key_fields]
     checked = refreshed = added = 0
+    changed = set(cols) != set(file_cols)  # a new statement column is a change too
     for rec in fresh.to_dict("records"):
-        key = tuple(rec[f] for f in KEY_FIELDS)
+        key = tuple(rec[f] for f in key_fields)
         if key not in index:
             rows.append(rec)
             index[key] = len(rows) - 1
             added += 1
+            changed = True
             continue
         checked += 1
         stored = rows[index[key]]
         diffs = [(c, stored[c], rec[c]) for c in comparable if stored[c] != rec[c]]
         if not diffs:
             continue
-        label = f"{rec['symbol']} {rec['dateTime']}"
+        label = f"{rec.get('symbol', '?')} {rec.get('dateTime', '?')}"
         print(f"  {label}: " + ", ".join(f"{c} {a!r} -> {b!r}" for c, a, b in diffs))
         rows[index[key]] = rec
         refreshed += 1
+        changed = True
 
-    df = pd.DataFrame(rows, columns=cols)
-    sort_on = [c for c in ("tradeDate", "dateTime") if c in cols]
-    if sort_on:
-        df = df.sort_values(sort_on, kind="stable")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(path, index=False)
+    if changed or not path.exists():
+        df = pd.DataFrame(rows, columns=cols)
+        sort_on = [c for c in ("tradeDate", "dateTime") if c in cols]
+        if sort_on:
+            df = df.sort_values(sort_on, kind="stable")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        df.to_csv(tmp, index=False)
+        os.replace(tmp, path)
     return checked, refreshed, added
+
+
+def update_history(trades, path=OUT_FILE):
+    """Merge `trades` into the trade ledger at `path` (see merge_ledger)."""
+    return merge_ledger(trades, path, KEY_FIELDS)
+
+
+def update_cash_history(cash, path=CASH_FILE):
+    """Merge `cash` into the cash ledger at `path` (see merge_ledger).
+
+    The cash ledger is what coupons-collected in the report accumulate from:
+    it persists across statement windows, so a short window never loses the
+    interest already received.
+    """
+    return merge_ledger(cash, path, CASH_KEY_FIELDS)
+
+
+def positions_file(date):
+    """The raw-positions cache for `date`: SCREENS / ibkr_positions_YYYYMMDD.csv."""
+    return SCREENS / f"ibkr_positions_{date:%Y%m%d}.csv"
+
+
+def write_positions(root, path):
+    """Dump every OpenPosition attribute as downloaded to `path`, atomically.
+
+    The raw rows are both cache and trigger: their presence for a date
+    short-circuits the next IBKR request. No OpenPosition rows (a flat
+    account) still writes a header-only file (`["symbol"]`) so the cache
+    exists and read_csv works. Returns the written frame.
+    """
+    df = pd.DataFrame([p.attrib for p in root.iter("OpenPosition")])
+    if df.empty:
+        print("no OpenPosition elements in the statement; caching a flat account")
+        df = pd.DataFrame(columns=["symbol"])
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    df.to_csv(tmp, index=False)
+    os.replace(tmp, path)
+    return df
+
+
+def read_cash_ledger():
+    """The persistent cash ledger as raw strings; an empty frame when missing."""
+    if not CASH_FILE.exists():
+        return pd.DataFrame(columns=CASH_KEY_FIELDS)
+    return pd.read_csv(CASH_FILE, dtype=str, keep_default_na=False)
 
 
 def net_positions(root):
@@ -168,6 +263,25 @@ def parse_symbol(symbol):
     month, day, year = (int(x) for x in parts[-1].split("/"))
     coupon = sum((Fraction(p) for p in parts[1:-1]), Fraction(0))
     return float(coupon), dt.date(2000 + year, month, day)
+
+
+def build_feed(prices, bonds):
+    """The priced feed for conventional gilts, two ways round.
+
+    Returns ({(redemption date, coupon %): (row, bond)}, {isin: (row, bond)}):
+    the first is what an IBKR symbol parsed by parse_symbol looks up, the
+    second the report's preferred match (the position's own isin attribute).
+    """
+    inventory = {b.isin: b for b in bonds if b.market == "conventional"}
+    by_key, by_isin = {}, {}
+    for _, r in prices.iterrows():
+        bond = inventory.get(r["isin"])
+        if bond is None:
+            continue
+        redeem = dt.date.fromisoformat(str(bond.redemption_date))
+        by_key[(redeem, round(float(r["coupon_pct"]), 6))] = (r, bond)
+        by_isin[str(r["isin"])] = (r, bond)
+    return by_key, by_isin
 
 
 def merged_zspread(face, pv, payment_date, settle, tenors, values):
@@ -210,14 +324,7 @@ def zero_coupon_table(root, prices, bonds, settle):
     """
     values, _ = fit(prices, bonds)
     tenors = DEFAULT_TENORS
-    inventory = {b.isin: b for b in bonds if b.market == "conventional"}
-    feed = {}
-    for _, r in prices.iterrows():
-        bond = inventory.get(r["isin"])
-        if bond is None:
-            continue
-        redeem = dt.date.fromisoformat(str(bond.redemption_date))
-        feed[(redeem, round(float(r["coupon_pct"]), 6))] = (r, bond)
+    feed, _ = build_feed(prices, bonds)
 
     nets = net_positions(root)
     flat = sorted(s for s, q in nets.items() if q <= 0)
@@ -290,37 +397,280 @@ def show(table, feed_day, settle):
         return
     print(
         f"\nportfolio as zero-coupon bonds (coupons + redemption) — "
-        f"feed {feed_day:%d/%m/%Y} close, settlement {settle:%d/%m/%Y}:"
+        f"feed {feed_day:%d/%m/%Y} intraday snapshot, settlement {settle:%d/%m/%Y}:"
     )
     print(table.to_string(index=False, float_format=lambda x: f"{x:,.2f}"))
     table.to_clipboard(index=False, float_format=lambda x: f"{x:,.2f}")
     print("copied to the clipboard")
 
 
-def main():
-    token, query_id = load_secrets()
-    root = ET.fromstring(fetch_statement(token, query_id))
+def positions_report_file(date):
+    """The HTML positions report for `date`: SCREENS / ibkr_positions_report_*.html."""
+    return SCREENS / f"ibkr_positions_report_{date:%Y%m%d}.html"
 
-    for tag in ["OpenPosition", "Trade", "CashTransaction"]:
-        if root.find(f".//{tag}") is None:
-            print(f"Tag {tag} not found in XML response")
-    positions = pd.DataFrame([p.attrib for p in root.iter("OpenPosition")])
-    trades = pd.DataFrame([t.attrib for t in root.iter("Trade")])
-    transactions = pd.DataFrame([t.attrib for t in root.iter("CashTransaction")])
-    print(positions.head())
-    print(trades.head())
-    print(transactions.head())
 
-    checked, refreshed, added = update_history(trade_records(root))
-    print(
-        f"\n{OUT_FILE}: {checked} trades checked, {refreshed} updated, "
-        f"{added} new, {checked - refreshed} unchanged"
+def _text(record, name):
+    """The raw statement field as a stripped string, or '' when absent."""
+    value = record.get(name)
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return ""
+    return str(value).strip()
+
+
+def _field(record, name):
+    """The raw statement field as a float, or None when absent or unparsable."""
+    text = _text(record, name)
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def hold_by_symbol(positions):
+    """The raw rows aggregated per symbol: ({symbol: held}, {short symbols}).
+
+    held carries isin, notional, cost and the cost flags: lots are summed (a
+    lot-level statement repeats the totals per lot), a Short side negates the
+    notional, and cost is costBasisMoney falling back to costBasisPrice x
+    position — a holding with neither keeps cost_known False.
+    """
+    held, shorts = {}, set()
+    for record in positions.to_dict("records"):
+        symbol = _text(record, "symbol")
+        if not symbol:
+            continue
+        entry = held.setdefault(
+            symbol,
+            {
+                "isin": "",
+                "notional": 0.0,
+                "cost": 0.0,
+                "cost_known": False,
+                "missing_cost": False,
+            },
+        )
+        side = _text(record, "side") or "Long"
+        quantity = _field(record, "position") or 0.0
+        if side.lower().startswith("short"):
+            quantity = -abs(quantity)
+            shorts.add(symbol)
+        entry["notional"] += quantity
+        entry["isin"] = entry["isin"] or _text(record, "isin")
+        cost = _field(record, "costBasisMoney")
+        if cost is None:
+            price = _field(record, "costBasisPrice")
+            if price is None:
+                entry["missing_cost"] = True
+            else:
+                cost = price * quantity
+        if cost is not None:
+            entry["cost"] += cost
+            entry["cost_known"] = True
+    return held, shorts
+
+
+def coupons_by_symbol(cash):
+    """{symbol: total cash received} for the ledger's Bond Interest rows."""
+    totals = {}
+    if cash is None or cash.empty or not {"symbol", "type", "amount"} <= set(cash.columns):
+        return totals
+    for record in cash.to_dict("records"):
+        if not _text(record, "type").startswith("Bond Interest"):
+            continue
+        amount = _field(record, "amount")
+        symbol = _text(record, "symbol")
+        if amount is not None and symbol:
+            totals[symbol] = totals.get(symbol, 0.0) + amount
+    return totals
+
+
+def positions_report(positions, cash, prices, bonds, settle):
+    """One row per held bond: notional, cost, market value, coupons, PnL.
+
+    PnL = (clean price + accrued) x notional/100 - cost + coupons collected,
+    cost being IBKR's costBasisMoney (accrued paid and fees included). Each
+    holding is matched to the feed on its isin first, then on the (redemption,
+    coupon) pair parsed from the symbol; a bond that cannot be priced or
+    costed is kept with blanks and a footnote rather than dropped. Returns
+    (df, notes), the notes being the report's footnotes.
+    """
+    held, shorts = hold_by_symbol(positions)
+    coupons = coupons_by_symbol(cash)
+    by_key, by_isin = build_feed(prices, bonds)
+    notes = []
+    rows = []
+
+    if not held:
+        notes.append("no open positions in the statement")
+
+    for symbol in sorted(held):
+        entry = held[symbol]
+        notional = entry["notional"]
+        cost = entry["cost"] if entry["cost_known"] else None
+        collected = coupons.get(symbol, 0.0)
+        if entry["missing_cost"]:
+            if entry["cost_known"]:
+                notes.append(f"{symbol}: a lot carries no cost field — PnL misses it")
+            else:
+                notes.append(f"{symbol}: no costBasisMoney/costBasisPrice — PnL left blank")
+        if symbol in shorts:
+            notes.append(f"{symbol}: short position — notional shown negative")
+
+        hit = by_isin.get(entry["isin"]) if entry["isin"] else None
+        if hit is None:
+            try:
+                coupon, redeem = parse_symbol(symbol)
+            except (ValueError, IndexError, ZeroDivisionError):
+                coupon = redeem = None
+            hit = by_key.get((redeem, round(coupon, 6))) if coupon is not None else None
+        if hit is None:
+            notes.append(f"{symbol}: no match in the price feed — price, accrued and PnL left blank")
+            rows.append(
+                {
+                    "symbol": symbol,
+                    "isin": entry["isin"],
+                    "notional": notional,
+                    "cost": cost,
+                    "clean_price": None,
+                    "accrued": None,
+                    "market_value": None,
+                    "coupons_collected": collected,
+                    "pnl": None,
+                }
+            )
+            continue
+
+        row, bond = hit
+        clean = float(row["clean_price"])
+        schedule = bond.schedule(settle)
+        ex = bond.ex_dividend_date
+        ex = dt.date.fromisoformat(str(ex)) if ex else None
+        accrued_per_100 = accrued(float(row["coupon_pct"]), schedule, settle, ex)
+        accrued_gbp = accrued_per_100 * notional / 100
+        market_value = (clean + accrued_per_100) * notional / 100
+        rows.append(
+            {
+                "symbol": symbol,
+                "isin": entry["isin"] or str(row["isin"]),
+                "notional": notional,
+                "cost": cost,
+                "clean_price": clean,
+                "accrued": accrued_gbp,
+                "market_value": market_value,
+                "coupons_collected": collected,
+                "pnl": market_value - cost + collected if cost is not None else None,
+            }
+        )
+
+    if cash is None or cash.empty:
+        notes.append(
+            "no Bond Interest cash rows — tick them in the Flex query's Cash Transactions"
+        )
+    elif not coupons:
+        notes.append("the cash ledger carries no Bond Interest rows yet")
+    else:
+        notes.append(
+            "coupons collected cover only the statement windows in the cash ledger"
+        )
+
+    df = pd.DataFrame(rows, columns=REPORT_COLUMNS)
+    if len(df):
+        total = {"symbol": "TOTAL", "isin": ""}
+        for column in (
+            "notional",
+            "cost",
+            "accrued",
+            "market_value",
+            "coupons_collected",
+            "pnl",
+        ):
+            total[column] = df[column].sum(min_count=1)
+        df = pd.concat([df, pd.DataFrame([total])], ignore_index=True)
+    return df, notes
+
+
+def write_positions_report(df, notes, meta, path):
+    """Write the positions report page to `path`: title with the run date.
+
+    The page carries the meta line (cached vs fetched, statement report date,
+    feed date, settlement), the positions table, the notes as footnotes and
+    the one-line PnL definition. Returns the path.
+    """
+    source = meta["source"]
+    line = (
+        f"run {meta['run']:%d/%m/%Y} &middot; {source} &middot; "
+        f"feed {meta['feed']:%d/%m/%Y} intraday snapshot &middot; "
+        f"settlement T+1 = {meta['settle']:%d/%m/%Y}"
     )
+    body = "\n".join(
+        [
+            f"<h1>IBKR positions {meta['run']:%d/%m/%Y}</h1>",
+            f'<p class="meta">{line}</p>',
+            "<h2>positions</h2>",
+            report_html.table(df, float_format=lambda x: f"{x:,.2f}"),
+            "<h2>notes</h2>",
+            "<ul>" + "".join(f"<li>{note}</li>" for note in notes) + "</ul>",
+            (
+                '<p class="stats">PnL = (clean price + accrued) &times; notional / 100 '
+                "&minus; cost + coupons collected; cost is IBKR's costBasisMoney "
+                "(accrued paid and fees included).</p>"
+            ),
+        ]
+    )
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        report_html.page(f"IBKR positions {meta['run']:%d/%m/%Y}", body),
+        encoding="utf-8",
+    )
+    print(f"wrote {path}")
+    return path
+
+
+def main():
+    today = dt.date.today()
+    path = positions_file(today)
+    if path.exists():
+        print(f"using cached {path} (no IBKR request, no statement to reconcile)")
+        positions = pd.read_csv(path, dtype=str, keep_default_na=False)
+        source = f"cached {path.name}, no statement to reconcile"
+    else:
+        token, query_id = load_secrets()
+        root = ET.fromstring(fetch_statement(token, query_id))
+        for tag in ["OpenPosition", "Trade", "CashTransaction"]:
+            if root.find(f".//{tag}") is None:
+                print(f"Tag {tag} not found in XML response")
+        statement = root.find(".//FlexStatement")
+        report_date = statement.get("reportDate") if statement is not None else None
+        source = f"fetched statement {report_date}" if report_date else "fetched statement"
+
+        checked, refreshed, added = update_history(trade_records(root))
+        print(
+            f"\n{OUT_FILE}: {checked} trades checked, {refreshed} updated, "
+            f"{added} new, {checked - refreshed} unchanged"
+        )
+        cash = cash_records(root)
+        if cash:
+            c_checked, c_refreshed, c_added = update_cash_history(cash)
+            print(
+                f"{CASH_FILE}: {c_checked} checked, {c_refreshed} updated, "
+                f"{c_added} new, {c_checked - c_refreshed} unchanged"
+            )
+        positions = write_positions(root, path)
 
     prices, bonds = load_data()
     feed_day = as_naive(prices["as_of"].iloc[0]).date()
     settle = next_business_day(feed_day)
-    show(zero_coupon_table(root, prices, bonds, settle), feed_day, settle)
+    df, notes = positions_report(positions, read_cash_ledger(), prices, bonds, settle)
+    write_positions_report(
+        df,
+        notes,
+        {"run": today, "source": source, "feed": feed_day, "settle": settle},
+        positions_report_file(today),
+    )
+    print(path)
 
 
 if __name__ == "__main__":

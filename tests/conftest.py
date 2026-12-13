@@ -5,6 +5,13 @@ from pathlib import Path
 # tests run even without `pip install -e .`; an installed copy would work too.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# Charts are only ever saved to disk here, never shown: force a non-interactive
+# backend before any test imports pyplot, or matplotlib opens real Tk windows
+# (TkAgg) and the suite dies on an intermittent _tkinter.TclError.
+import matplotlib
+
+matplotlib.use("Agg")
+
 from bond_management.core.bond import Bond
 
 

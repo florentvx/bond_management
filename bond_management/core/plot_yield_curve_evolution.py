@@ -1,4 +1,4 @@
-"""Generate yield curve evolution plot and return analytics (volatility & correlation) from zspread_history_alt.csv.
+"""Generate yield curve evolution plot and return analytics (volatility & correlation) from zspread_history.csv.
 
 Usage:
     python bond_management/core/plot_yield_curve_evolution.py
@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 SCREENS_DIR = Path("screens")
-ALT_HISTORY_FILE = SCREENS_DIR / "zspread_history_alt.csv"
+ZSPREAD_FILE = SCREENS_DIR / "zspread_history.csv"
 OUT_PLOT_FILE = SCREENS_DIR / "yield_curve_evolution.png"
 
 TENORS = [0.5, 1.0, 3.0, 5.0, 10.0, 20.0, 30.0, 50.0]
@@ -19,15 +19,15 @@ TENOR_COLS = ["0.5y", "1y", "3y", "5y", "10y", "20y", "30y", "50y"]
 
 
 def generate_analytics():
-    if not ALT_HISTORY_FILE.exists():
-        raise FileNotFoundError(f"{ALT_HISTORY_FILE} not found.")
+    if not ZSPREAD_FILE.exists():
+        raise FileNotFoundError(f"{ZSPREAD_FILE} not found.")
 
-    raw_df = pd.read_csv(ALT_HISTORY_FILE)
+    raw_df = pd.read_csv(ZSPREAD_FILE)
 
-    # 1. Delete all data before March 2026 (keep feed >= '2026-03-01')
+    # 1. Analyse from March 2026 on — in memory only: ZSPREAD_FILE is zhistory's
+    # output and must never be rewritten from here.
     df = raw_df[raw_df["feed"] >= "2026-03-01"].copy().reset_index(drop=True)
-    df.to_csv(ALT_HISTORY_FILE, index=False)
-    print(f"Updated {ALT_HISTORY_FILE}: {len(df)} trading days from {df['feed'].min()} to {df['feed'].max()}")
+    print(f"analysing {len(df)} trading days from {df['feed'].min()} to {df['feed'].max()}")
 
     # 2. Select representative dates for yield curve evolution plot (March - October 2026)
     sample_dates = [

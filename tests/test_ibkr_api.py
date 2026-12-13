@@ -1,5 +1,6 @@
 import datetime as dt
 import math
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pandas as pd
@@ -7,17 +8,21 @@ import pytest
 from conftest import make_bond
 
 from bond_management.core.dates import as_naive, next_business_day
-from bond_management.core.pricing import YEAR
+from bond_management.core.pricing import YEAR, accrued
 from bond_management.core.zspread import DEFAULT_TENORS, fit, z_at
 from bond_management.scripts import ibkr_api
 from bond_management.scripts.ibkr_api import (
     KEY_FIELDS,
     TABLE_COLUMNS,
+    cash_records,
     net_positions,
     parse_symbol,
+    positions_report,
     show,
     trade_records,
+    update_cash_history,
     update_history,
+    write_positions_report,
     zero_coupon_table,
 )
 
@@ -360,3 +365,378 @@ class TestShow:
         monkeypatch.setattr(pd.DataFrame, "to_clipboard", boom)
         show(pd.DataFrame(columns=TABLE_COLUMNS), dt.date(2026, 11, 6), SETTLE)
         assert "no net-long holding matched the price feed" in capsys.readouterr().out
+
+
+STMT_XML = (
+    '<FlexStatements><FlexStatement accountId="U1">'
+    '<OpenPosition symbol="UKT 4 06/07/30" isin="GB00SYNTH002" position="500"'
+    ' side="Long" costBasisMoney="550.0"/>'
+    '<Trade accountId="U1" dateTime="2026-10-23;034123" symbol="UKT 4 06/07/30"'
+    ' buySell="BUY" quantity="500" tradePrice="110.0" tradeDate="2026-10-23"/>'
+    "</FlexStatement></FlexStatements>"
+)
+
+CASH_STMT_XML = (
+    '<FlexStatements><FlexStatement accountId="U1" reportDate="2026-11-13">'
+    '<OpenPosition symbol="UKT 4 06/07/30" isin="GB00SYNTH002" position="500"'
+    ' side="Long" costBasisMoney="550.0"/>'
+    '<Trade accountId="U1" dateTime="2026-10-23;034123" symbol="UKT 4 06/07/30"'
+    ' buySell="BUY" quantity="500" tradePrice="110.0" tradeDate="2026-10-23"/>'
+    '<CashTransaction accountId="U1" dateTime="2026-09-07;080000"'
+    ' symbol="UKT 4 06/07/30" type="Bond Interest Received" amount="10.0"/>'
+    "</FlexStatement></FlexStatements>"
+)
+
+
+class TestWritePositions:
+    def test_dumps_every_openposition_attribute_raw(self, tmp_path):
+        path = tmp_path / "screens" / "ibkr_positions_20261126.csv"
+        df = ibkr_api.write_positions(ET.fromstring(STMT_XML), path)
+        stored = pd.read_csv(path, dtype=str, keep_default_na=False)
+        assert list(stored.columns) == list(df.columns)
+        assert stored.iloc[0]["position"] == "500"
+        assert stored.iloc[0]["costBasisMoney"] == "550.0"
+        assert stored.iloc[0]["isin"] == "GB00SYNTH002"
+        assert not list(path.parent.glob("*.tmp"))
+
+    def test_flat_account_still_writes_the_cache(self, tmp_path, capsys):
+        path = tmp_path / "screens" / "ibkr_positions_20261126.csv"
+        df = ibkr_api.write_positions(ET.fromstring("<Statement/>"), path)
+        assert path.exists()
+        assert list(pd.read_csv(path).columns) == ["symbol"]
+        assert df.empty
+        assert "flat account" in capsys.readouterr().out
+
+
+def cash(**overrides):
+    row = {
+        "accountId": "U1",
+        "dateTime": "2026-09-07;080000",
+        "symbol": "UKT 4 06/07/30",
+        "type": "Bond Interest Received",
+        "amount": "10.0",
+    }
+    row.update(overrides)
+    return row
+
+
+def empty_cash():
+    return pd.DataFrame(columns=ibkr_api.CASH_KEY_FIELDS)
+
+
+class TestCashRecords:
+    def test_a_statement_without_cash_transactions_is_not_an_error(self):
+        assert cash_records(ET.fromstring(STMT_XML)) == []
+
+    def test_missing_field_raises(self):
+        root = ET.fromstring(
+            '<FlexStatements><CashTransaction accountId="U1" dateTime="x"'
+            ' symbol="UKT 4 06/07/30" amount="1"/></FlexStatements>'
+        )
+        with pytest.raises(RuntimeError, match="lacks fields"):
+            cash_records(root)
+
+
+class TestUpdateCashHistory:
+    def test_first_run_writes_every_row_oldest_first(self, tmp_path):
+        path = tmp_path / "screens" / "ibkr_cash.csv"
+        checked, refreshed, added = update_cash_history(
+            [cash(dateTime="2026-11-07;080000"), cash()], path
+        )
+        assert (checked, refreshed, added) == (0, 0, 2)
+        df = pd.read_csv(path, dtype=str, keep_default_na=False)
+        assert list(df["dateTime"]) == ["2026-09-07;080000", "2026-11-07;080000"]
+        assert set(ibkr_api.CASH_KEY_FIELDS) <= set(df.columns)
+
+    def test_rerun_of_the_same_statement_changes_nothing(self, tmp_path, capsys):
+        path = tmp_path / "ibkr_cash.csv"
+        update_cash_history([cash()], path)
+        before = path.read_text()
+        checked, refreshed, added = update_cash_history([cash()], path)
+        assert (checked, refreshed, added) == (1, 0, 0)
+        assert path.read_text() == before
+        assert capsys.readouterr().out == ""
+
+    def test_cash_the_statement_no_longer_carries_is_kept(self, tmp_path):
+        path = tmp_path / "ibkr_cash.csv"
+        update_cash_history([cash(), cash(dateTime="2026-11-07;080000")], path)
+        checked, refreshed, added = update_cash_history([cash()], path)
+        assert (checked, refreshed, added) == (1, 0, 0)
+        assert len(pd.read_csv(path)) == 2
+
+
+def fake_feed():
+    """The synthetic market, standing in for load_data() — no network."""
+    return synthetic_market()
+
+
+class TestMainPositionsCache:
+    def test_cache_hit_never_calls_ibkr(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.chdir(tmp_path)
+        cached = ibkr_api.positions_file(dt.date.today())
+        cached.parent.mkdir(parents=True)
+        cached.write_text("symbol\n")
+        monkeypatch.setattr(ibkr_api, "load_data", fake_feed)
+        monkeypatch.setattr(
+            pd.DataFrame, "to_clipboard", lambda self, **kw: pytest.fail("clipboard used")
+        )
+
+        def boom(*args, **kwargs):
+            raise AssertionError("a cache hit must not reach IBKR")
+
+        monkeypatch.setattr(ibkr_api, "load_secrets", boom)
+        monkeypatch.setattr(ibkr_api, "fetch_statement", boom)
+        ibkr_api.main()
+        out = capsys.readouterr().out
+        assert "using cached" in out and "no IBKR request" in out
+        assert not (tmp_path / "screens" / "ibkr_trades.csv").exists()
+        assert not (tmp_path / "screens" / "ibkr_cash.csv").exists()
+        report = ibkr_api.positions_report_file(dt.date.today())
+        assert report.exists()  # the report still rebuilds against the fresh feed
+        assert "no statement to reconcile" in report.read_text(encoding="utf-8")
+
+    def test_fetch_run_caches_positions_and_reconciles_trades(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(ibkr_api, "load_data", fake_feed)
+        calls = []
+        monkeypatch.setattr(ibkr_api, "load_secrets", lambda: ("tok", "qid"))
+        monkeypatch.setattr(
+            ibkr_api,
+            "fetch_statement",
+            lambda token, query_id: calls.append(query_id) or STMT_XML,
+        )
+        ibkr_api.main()
+        assert calls == ["qid"]
+        positions = ibkr_api.positions_file(dt.date.today())
+        stored = pd.read_csv(positions, dtype=str, keep_default_na=False)
+        assert stored.iloc[0]["symbol"] == "UKT 4 06/07/30"
+        trades = pd.read_csv(
+            tmp_path / "screens" / "ibkr_trades.csv", dtype=str, keep_default_na=False
+        )
+        assert list(trades["dateTime"]) == ["2026-10-23;034123"]
+        out = capsys.readouterr().out
+        assert "1 new" in out and str(positions) in out
+        assert "Tag CashTransaction not found" in out
+        assert ibkr_api.positions_report_file(dt.date.today()).exists()
+
+    def test_fetch_run_merges_the_cash_ledger(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(ibkr_api, "load_data", fake_feed)
+        monkeypatch.setattr(ibkr_api, "load_secrets", lambda: ("tok", "qid"))
+        monkeypatch.setattr(ibkr_api, "fetch_statement", lambda t, q: CASH_STMT_XML)
+        ibkr_api.main()
+        ledger = pd.read_csv(
+            tmp_path / "screens" / "ibkr_cash.csv", dtype=str, keep_default_na=False
+        )
+        assert list(ledger["type"]) == ["Bond Interest Received"]
+        assert list(ledger["amount"]) == ["10.0"]
+        out = capsys.readouterr().out
+        assert "ibkr_cash.csv: 0 checked, 0 updated, 1 new" in out
+        report = ibkr_api.positions_report_file(dt.date.today())
+        html = report.read_text(encoding="utf-8")
+        assert "fetched statement 2026-11-13" in html
+        assert "coupons collected cover only the statement windows" in html
+
+    def test_positions_are_written_only_after_the_trade_merge(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(ibkr_api, "load_secrets", lambda: ("tok", "qid"))
+        monkeypatch.setattr(ibkr_api, "fetch_statement", lambda t, q: STMT_XML)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("ledger merge failed")
+
+        monkeypatch.setattr(ibkr_api, "update_history", boom)
+        with pytest.raises(RuntimeError, match="ledger merge failed"):
+            ibkr_api.main()
+        assert not ibkr_api.positions_file(dt.date.today()).exists()
+
+    def test_positions_are_written_only_after_the_cash_merge(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(ibkr_api, "load_data", fake_feed)
+        monkeypatch.setattr(ibkr_api, "load_secrets", lambda: ("tok", "qid"))
+        monkeypatch.setattr(ibkr_api, "fetch_statement", lambda t, q: CASH_STMT_XML)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("cash merge failed")
+
+        monkeypatch.setattr(ibkr_api, "update_cash_history", boom)
+        with pytest.raises(RuntimeError, match="cash merge failed"):
+            ibkr_api.main()
+        assert not ibkr_api.positions_file(dt.date.today()).exists()
+
+
+class TestPositionsReport:
+    def test_pnl_is_market_value_minus_cost_plus_coupons(self):
+        prices, bonds = synthetic_market()
+        positions = pd.DataFrame(
+            [
+                {
+                    "symbol": "UKT 4 06/07/30",
+                    "isin": "GB00SYNTH002",
+                    "position": "500",
+                    "side": "Long",
+                    "costBasisMoney": "550.0",
+                }
+            ]
+        )
+        cash = pd.DataFrame(
+            [
+                {
+                    "symbol": "UKT 4 06/07/30",
+                    "type": "Bond Interest Received",
+                    "amount": "10.0",
+                }
+            ]
+        )
+        df, _ = positions_report(positions, cash, prices, bonds, SETTLE)
+        row = df[df["symbol"] == "UKT 4 06/07/30"].iloc[0]
+        per_100 = accrued(4.0, bonds[1].schedule(SETTLE), SETTLE, None)
+        assert row["notional"] == 500
+        assert row["cost"] == 550.0
+        assert row["clean_price"] == 110.0
+        assert row["accrued"] == pytest.approx(per_100 * 500 / 100)
+        assert row["market_value"] == pytest.approx((110.0 + per_100) * 500 / 100)
+        assert row["coupons_collected"] == 10.0
+        assert row["pnl"] == pytest.approx(row["market_value"] - 550.0 + 10.0)
+        total = df[df["symbol"] == "TOTAL"].iloc[0]
+        assert total["notional"] == 500
+        assert total["pnl"] == pytest.approx(row["pnl"])
+
+    def test_the_isin_match_wins_over_the_symbol(self):
+        prices, bonds = synthetic_market()
+        positions = pd.DataFrame(
+            [
+                {
+                    "symbol": "UKT 4 12/07/31",  # parses to the 105.0 gilt
+                    "isin": "GB00SYNTH002",  # but the position says 110.0
+                    "position": "100",
+                    "side": "Long",
+                    "costBasisMoney": "100.0",
+                }
+            ]
+        )
+        df, _ = positions_report(positions, empty_cash(), prices, bonds, SETTLE)
+        assert df.iloc[0]["clean_price"] == 110.0
+
+    def test_an_unmatched_symbol_is_kept_with_blanks_and_a_note(self):
+        prices, bonds = synthetic_market()
+        positions = pd.DataFrame(
+            [{"symbol": "UKT 9 1/2 01/01/40", "position": "100", "costBasisMoney": "90.0"}]
+        )
+        df, notes = positions_report(positions, empty_cash(), prices, bonds, SETTLE)
+        row = df.iloc[0]
+        assert row["notional"] == 100
+        assert row["cost"] == 90.0
+        assert pd.isna(row["clean_price"]) and pd.isna(row["pnl"])
+        assert any("no match in the price feed" in note for note in notes)
+
+    def test_cost_falls_back_to_the_price_and_blanks_without_one(self):
+        prices, bonds = synthetic_market()
+        positions = pd.DataFrame(
+            [
+                {"symbol": "UKT 4 06/07/30", "position": "500", "costBasisPrice": "1.1"},
+                {"symbol": "UKT 4 12/07/31", "position": "700"},
+            ]
+        )
+        df, notes = positions_report(positions, empty_cash(), prices, bonds, SETTLE)
+        held = df.set_index("symbol")
+        assert held.loc["UKT 4 06/07/30", "cost"] == pytest.approx(550.0)
+        assert pd.isna(held.loc["UKT 4 12/07/31", "cost"])
+        assert pd.isna(held.loc["UKT 4 12/07/31", "pnl"])
+        assert any("no costBasisMoney/costBasisPrice" in note for note in notes)
+
+    def test_short_positions_are_negated_and_footnoted(self):
+        prices, bonds = synthetic_market()
+        positions = pd.DataFrame(
+            [
+                {
+                    "symbol": "UKT 4 06/07/30",
+                    "isin": "GB00SYNTH002",
+                    "position": "500",
+                    "side": "Short",
+                    "costBasisMoney": "550.0",
+                }
+            ]
+        )
+        df, notes = positions_report(positions, empty_cash(), prices, bonds, SETTLE)
+        row = df.iloc[0]
+        assert row["notional"] == -500
+        assert row["market_value"] < 0
+        assert any("short position" in note for note in notes)
+
+    def test_a_flat_statement_reports_no_positions(self):
+        prices, bonds = synthetic_market()
+        df, notes = positions_report(
+            pd.DataFrame(columns=["symbol"]), empty_cash(), prices, bonds, SETTLE
+        )
+        assert df.empty
+        assert any("no open positions" in note for note in notes)
+
+    def test_coupons_come_from_the_interest_rows_only(self):
+        prices, bonds = synthetic_market()
+        positions = pd.DataFrame(
+            [{"symbol": "UKT 4 06/07/30", "isin": "GB00SYNTH002", "position": "500",
+              "costBasisMoney": "550.0"}]
+        )
+        cash = pd.DataFrame(
+            [
+                {"symbol": "UKT 4 06/07/30", "type": "Bond Interest Received",
+                 "amount": "10.0"},
+                {"symbol": "UKT 4 06/07/30", "type": "Withholding Tax", "amount": "-2.5"},
+                {"symbol": "UKT 4 12/07/31", "type": "Bond Interest Received",
+                 "amount": "7.0"},
+            ]
+        )
+        df, _ = positions_report(positions, cash, prices, bonds, SETTLE)
+        assert df.iloc[0]["coupons_collected"] == 10.0
+
+
+class TestPositionsReportHtml:
+    def test_page_carries_the_table_the_notes_and_the_meta(self, tmp_path):
+        prices, bonds = synthetic_market()
+        positions = pd.DataFrame(
+            [
+                {
+                    "symbol": "UKT 4 06/07/30",
+                    "isin": "GB00SYNTH002",
+                    "position": "500",
+                    "side": "Long",
+                    "costBasisMoney": "550.0",
+                }
+            ]
+        )
+        cash = pd.DataFrame(
+            [
+                {
+                    "symbol": "UKT 4 06/07/30",
+                    "type": "Bond Interest Received",
+                    "amount": "10.0",
+                }
+            ]
+        )
+        df, notes = positions_report(positions, cash, prices, bonds, SETTLE)
+        path = write_positions_report(
+            df,
+            notes,
+            {
+                "run": dt.date(2026, 11, 13),
+                "source": "fetched statement 2026-11-13",
+                "feed": dt.date(2026, 11, 6),
+                "settle": SETTLE,
+            },
+            tmp_path / "screens" / "ibkr_positions_report_20261113.html",
+        )
+        html = path.read_text(encoding="utf-8")
+        assert "UKT 4 06/07/30" in html
+        assert "TOTAL" in html
+        assert "fetched statement 2026-11-13" in html
+        assert "13/11/2026" in html
+        assert "PnL = (clean price + accrued)" in html
+        for note in notes:
+            assert note in html

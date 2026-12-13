@@ -2,11 +2,11 @@
 
     prices, bonds = load_data()
 
-load_data() reads the cached price file when its feed timestamp has reached the
-17:00 close (weekends and bank holidays read the previous trading day's file)
-and refetches it otherwise, then pairs the prices with the newest DMO gilts in
-issue as Bond objects, downloading a fresh inventory from DMO when a priced
-gilt is missing from it or the cached one is over a month old.
+load_data() reads the cached intraday snapshot when its feed timestamp has
+reached the 17:00 close (weekends and bank holidays read the previous trading
+day's file) and refetches it otherwise, then pairs the prices with the newest
+DMO gilts in issue as Bond objects, downloading a fresh inventory from DMO
+when a priced gilt is missing from it or the cached one is over a month old.
 force=True ignores both caches.
 """
 
@@ -154,7 +154,7 @@ def scrape_gilts():
 
 
 def cached_prices(path, cutoff):
-    """The cached price file when it already holds the cutoff close, else None."""
+    """The cached intraday snapshot when its feed timestamp has reached the cutoff, else None."""
     if not path.exists():
         return None
     try:
@@ -175,7 +175,7 @@ def cached_prices(path, cutoff):
             f"{path.name} only has {as_of:%d/%m/%Y %H:%M}, refetching for the 17:00 close"
         )
         return None
-    print(f"{path.name} already has the {as_of:%d/%m/%Y %H:%M} close")
+    print(f"{path.name} already has the {as_of:%d/%m/%Y %H:%M} snapshot")
     df["as_of"] = pd.to_datetime(df["as_of"])
     return df
 
@@ -227,14 +227,14 @@ def scrape_problems(df, previous):
 
 
 def load_gilt_prices(out_dir=OUT_DIR, force=False):
-    """Gilt prices for the latest trading day.
+    """Latest intraday gilt-price snapshot.
 
     Weekend and bank-holiday runs point at the previous trading day's file, and
-    a cached file is only reused once its feed timestamp reaches that day's
+    a cached snapshot is only reused once its feed timestamp reaches that day's
     17:00 close; otherwise the feed is refetched and saved under the same name.
     A scrape that is empty, corrupt or missing gilts that were still live in
-    the newest cached close is never written: that file is kept and returned
-    instead. A gilt that matured out of the feed since the cached close is
+    the newest cached snapshot is never written: that file is kept and returned
+    instead. A gilt that matured out of the feed since the cached snapshot is
     expected, not a partial scrape. force=True skips the cache and refetches
     the feed.
     """
@@ -276,7 +276,7 @@ def load_gilt_prices(out_dir=OUT_DIR, force=False):
             f"feed only shows {as_of:%d/%m/%Y %H:%M}, close is {CLOSE:%H:%M}"
         )
     else:
-        print(f"{path.name} <- {len(df)} gilts, {as_of:%d/%m/%Y %H:%M} close")
+        print(f"{path.name} <- {len(df)} gilts, {as_of:%d/%m/%Y %H:%M} snapshot")
     return df
 
 
