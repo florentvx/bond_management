@@ -4,7 +4,7 @@ Needs curl_cffi: plain requests is served DMO's CAPTCHA page, an impersonated
 Chrome session is not. DMO publishes the day's COB data during the working day;
 before that fetch() falls back to the latest date that has data.
 
-The CLI is the repo-root `dmo.py` executable (see its docstring for usage).
+The CLI is `python bond_management/core/dmo.py` (see its docstring for usage).
 """
 
 import argparse
@@ -19,9 +19,11 @@ import xlrd
 from curl_cffi import requests as cr
 
 if __package__:
+    from .. import SCREENS_DIR
     from .bond import Bond
     from .dates import excel_date, parse_date, parse_utc_datetime
 else:
+    from bond_management import SCREENS_DIR
     from bond_management.core.bond import Bond
     from bond_management.core.dates import excel_date, parse_date, parse_utc_datetime
 
@@ -35,7 +37,7 @@ CAPTCHA = b"ShieldSquare Captcha"
 NO_DATA = "No information".encode("utf-16-le")
 FAILED = b"Unable to fulfil the report request"
 
-OUT_DIR = Path("screens")
+OUT_DIR = SCREENS_DIR
 RETRIES = 3
 MAX_AGE_DAYS = 31
 FETCH_ERRORS = (RuntimeError, ValueError, cr.exceptions.RequestException)

@@ -1,10 +1,16 @@
 import datetime as dt
+from pathlib import Path
 
 import pandas as pd
 import pytest
 from conftest import FakeResponse, make_bond
 
 import bond_management as bm
+
+
+def test_screens_dir_is_the_repo_screens():
+    assert bm.SCREENS_DIR == Path(__file__).resolve().parents[1] / "screens"
+    assert bm.OUT_DIR == bm.SCREENS_DIR
 
 
 def make_page(rows_html, as_of="02 Oct 2026 17:00", headers=None):

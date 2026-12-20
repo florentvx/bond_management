@@ -11,16 +11,14 @@ the chart embedded as base64, and the yield table with its diff-bp stats.
 Nothing goes to the clipboard.
 """
 
-from pathlib import Path
-
 import matplotlib.pyplot as plt
 
-from bond_management import load_data
+from bond_management import SCREENS_DIR, load_data
 from bond_management.core.dates import as_naive, next_business_day
 from bond_management.scripts import generate_graph, report_html
 from bond_management.scripts.yield_table import build_table, diff_stats
 
-OUT_DIR = Path("screens")
+OUT_DIR = SCREENS_DIR
 
 TITLE = "UK gilts - live report"
 

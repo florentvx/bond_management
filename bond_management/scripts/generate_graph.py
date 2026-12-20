@@ -33,12 +33,12 @@ figure for the report page.
 """
 
 import datetime as dt
-from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from bond_management import SCREENS_DIR
 from bond_management.core.pricing import accrued, yield_from_price
 from bond_management.core.zspread import (
     DEFAULT_TENORS,
@@ -52,7 +52,7 @@ SETTLE_LAG = 91  # days from settlement to the synthetic gilt's first coupon
 GRID = range(1, 102)  # future coupons per synthetic gilt: 0.25y to 50.25y
 SHORT_END = 0.5  # gilts maturing sooner are left out of the axis range
 COLOUR_SPAN = 25.0  # residual colour scale floor, bp (saturation beyond it)
-OUT_DIR = Path("screens")
+OUT_DIR = SCREENS_DIR
 CMAP = "RdYlGn"  # positive residual (cheap) reads green, negative (rich) red
 FOOTNOTE = (
     "synthetic par gilt: semi-annual coupon, settles mid-period (accrued = 1/4 coupon), "

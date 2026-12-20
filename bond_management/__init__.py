@@ -18,11 +18,16 @@ import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 
-from .core import dmo
 from .core.bond import Bond
 from .core.dates import CLOSE, as_naive, feed_date
 
+SCREENS_DIR = Path(__file__).resolve().parents[1] / "screens"
+
+# SCREENS_DIR must exist before dmo imports it back from this package.
+from .core import dmo
+
 __all__ = [
+    "SCREENS_DIR",
     "Bond",
     "cached_prices",
     "feed_date",
@@ -34,7 +39,7 @@ __all__ = [
 
 URL = "https://giltsyield.com/bond/"
 HEADERS = {"User-Agent": "personal-gilt-tracker (contact: you@example.com)"}
-OUT_DIR = Path("screens")
+OUT_DIR = SCREENS_DIR
 COLUMNS = [
     "name",
     "tidm",
