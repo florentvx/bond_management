@@ -24,8 +24,11 @@ statement is fetched and:
 Every run — cached or fetched — then rebuilds screens/ibkr_positions_report_
 YYYYMMDD.html against the fresh price feed: one row per held bond (notional,
 cost, clean price, accrued, coupons collected, total PnL =
-(clean + accrued) x notional/100 - cost + coupons) plus footnotes for what
-could not be priced or costed. Nothing goes to the clipboard.
+(clean + accrued) x notional/100 - cost + coupons), the trade ledger
+enriched by trades_report (trade date, total cost, coupons received,
+current value, PnL — its TOTAL row is the open portfolio if sold), the cash
+ledger as downloaded, plus footnotes for what could not be priced or
+costed. Nothing goes to the clipboard.
 
 The zero-coupon portfolio table is parked for now: `zero_coupon_table` and
 `show` stay in this module with their tests, but `main()` no longer calls them.
@@ -40,9 +43,9 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import requests
+from curl_cffi import requests as cr
 
-from bond_management import load_data
+from bond_management import SCREENS_DIR, load_data
 from bond_management.core.dates import as_naive, next_business_day
 from bond_management.core.pricing import BRACKET, TOL, YEAR, accrued, cashflows
 from bond_management.core.zspread import DEFAULT_TENORS, fit, residual_zspread, z_at
@@ -50,7 +53,7 @@ from bond_management.scripts import report_html
 
 BASE = "https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService"
 SECRETS_FILE = Path(__file__).resolve().parents[2] / "secrets" / "ibkr.env"
-SCREENS = Path("screens")
+SCREENS = SCREENS_DIR
 OUT_FILE = SCREENS / "ibkr_trades.csv"
 CASH_FILE = SCREENS / "ibkr_cash.csv"
 KEY_FIELDS = ["accountId", "dateTime", "symbol", "buySell", "quantity", "tradePrice"]
@@ -66,9 +69,32 @@ REPORT_COLUMNS = [
     "coupons_collected",
     "pnl",
 ]
+# what the report shows of the trade ledger: tradeDate alone identifies a
+# trade (dateTime's time dropped), accruedInt is dropped, netCash becomes
+# total_cost, and trades_report appends the position-level coupons_collected,
+# current_value and pnl. Also dropped as per-row noise: accountId, currency,
+# assetCategory, plus tradeDate, cost and proceeds as duplicates of dateTime,
+# netCash and each other.
+TRADE_REPORT_COLUMNS = [
+    "tradeDate",
+    "symbol",
+    "buySell",
+    "quantity",
+    "tradePrice",
+    "fifoPnlRealized",
+    "total_cost",
+    "coupons_collected",
+    "current_value",
+    "pnl",
+]
+CASH_REPORT_COLUMNS = ["dateTime", "symbol", "type", "amount", "settleDate", "description"]
 TABLE_COLUMNS = ["payment_date", "amount", "curve_pv", "pv", "zspread_bp"]
 POLL_ATTEMPTS = 10
 POLL_SECONDS = 5
+# IBKR answers GetStatement with a FlexStatementResponse envelope while the
+# report is still generating (1019) or while the 10-requests/min budget is
+# spent (1018); those keep polling. Anything else is a real failure.
+RETRYABLE_CODES = {"1018", "1019"}
 
 
 def load_secrets():
@@ -88,9 +114,17 @@ def load_secrets():
 
 
 def fetch_statement(token, query_id):
-    """Request a Flex report by query id and poll until it is ready; return the XML."""
-    r = requests.get(
-        f"{BASE}/SendRequest", params={"t": token, "q": query_id, "v": 3}, timeout=30
+    """Request a Flex report by query id and poll until it is ready; return the XML.
+
+    Needs curl_cffi: plain requests is blocked by IBKR's Akamai layer with a
+    403 Access Denied page (same bot protection as DMO), an impersonated
+    Chrome session is not.
+    """
+    r = cr.get(
+        f"{BASE}/SendRequest",
+        params={"t": token, "q": query_id, "v": 3},
+        impersonate="chrome",
+        timeout=30,
     )
     r.raise_for_status()
     root = ET.fromstring(r.text)
@@ -101,12 +135,23 @@ def fetch_statement(token, query_id):
     # The report takes a few seconds to generate
     for _ in range(POLL_ATTEMPTS):
         time.sleep(POLL_SECONDS)
-        r = requests.get(
-            f"{BASE}/GetStatement", params={"t": token, "q": ref_code, "v": 3}, timeout=30
+        r = cr.get(
+            f"{BASE}/GetStatement",
+            params={"t": token, "q": ref_code, "v": 3},
+            impersonate="chrome",
+            timeout=30,
         )
         r.raise_for_status()
-        if "<FlexStatements" in r.text or "," in r.text[:200]:
+        if "<FlexStatements" in r.text:
             return r.text
+        if "<FlexStatementResponse" in r.text:
+            envelope = ET.fromstring(r.text)
+            status = envelope.findtext("Status")
+            code = envelope.findtext("ErrorCode") or ""
+            if status == "Warn" or code in RETRYABLE_CODES:
+                continue
+            raise RuntimeError(f"GetStatement failed: {r.text.strip()}")
+        # anything else (plain-text "still processing" replies) keeps polling
     raise RuntimeError(f"statement not ready after {POLL_ATTEMPTS} tries: {r.text.strip()}")
 
 
@@ -195,19 +240,23 @@ def merge_ledger(fresh, path, key_fields):
     return checked, refreshed, added
 
 
-def update_history(trades, path=OUT_FILE):
-    """Merge `trades` into the trade ledger at `path` (see merge_ledger)."""
-    return merge_ledger(trades, path, KEY_FIELDS)
+def update_history(trades, path=None):
+    """Merge `trades` into the trade ledger at `path` (see merge_ledger).
+
+    `path` defaults to OUT_FILE at call time so tests can repoint the ledger.
+    """
+    return merge_ledger(trades, path or OUT_FILE, KEY_FIELDS)
 
 
-def update_cash_history(cash, path=CASH_FILE):
+def update_cash_history(cash, path=None):
     """Merge `cash` into the cash ledger at `path` (see merge_ledger).
 
     The cash ledger is what coupons-collected in the report accumulate from:
     it persists across statement windows, so a short window never loses the
-    interest already received.
+    interest already received. `path` defaults to CASH_FILE at call time so
+    tests can repoint the ledger.
     """
-    return merge_ledger(cash, path, CASH_KEY_FIELDS)
+    return merge_ledger(cash, path or CASH_FILE, CASH_KEY_FIELDS)
 
 
 def positions_file(date):
@@ -240,6 +289,13 @@ def read_cash_ledger():
     if not CASH_FILE.exists():
         return pd.DataFrame(columns=CASH_KEY_FIELDS)
     return pd.read_csv(CASH_FILE, dtype=str, keep_default_na=False)
+
+
+def read_trade_ledger():
+    """The persistent trade ledger as raw strings; an empty frame when missing."""
+    if not OUT_FILE.exists():
+        return pd.DataFrame(columns=KEY_FIELDS)
+    return pd.read_csv(OUT_FILE, dtype=str, keep_default_na=False)
 
 
 def net_positions(root):
@@ -486,6 +542,117 @@ def coupons_by_symbol(cash):
     return totals
 
 
+def trades_report(trades, cash, prices, bonds, settle):
+    """The trade ledger shaped for the report: cost, coupons, value, PnL.
+
+    One row per trade: tradeDate (the date alone identifies it) replaces
+    dateTime, accruedInt is dropped, netCash becomes total_cost (positive
+    on a buy), and every row carries its bond's coupons received and its
+    current value — the net position marked at the feed's dirty price, what
+    it would fetch if sold — with pnl = current_value - total_cost. A SELL
+    keeps only its realised fifoPnlRealized; a closed bond is worth 0 with
+    no open PnL. The TOTAL row is the open portfolio if sold: cost summed,
+    coupons and value counted once per bond (bonds since closed drop out),
+    pnl = current value - total cost. Symbols the feed cannot price keep
+    blank value and are footnoted. Returns (df, notes) in
+    TRADE_REPORT_COLUMNS order.
+    """
+    if trades is None or trades.empty:
+        return pd.DataFrame(columns=TRADE_REPORT_COLUMNS), []
+    by_key, _ = build_feed(prices, bonds)
+
+    coupons = {}
+    for rec in cash.to_dict("records") if cash is not None else []:
+        symbol = _text(rec, "symbol")
+        if symbol and _text(rec, "type") == "Bond Interest Received":
+            amount = _field(rec, "amount")
+            if amount is not None:
+                coupons[symbol] = coupons.get(symbol, 0.0) + amount
+
+    net = {}
+    for rec in trades.to_dict("records"):
+        symbol = _text(rec, "symbol")
+        qty = _field(rec, "quantity")
+        if symbol and qty is not None:
+            side = -1 if _text(rec, "buySell").upper().startswith("S") else 1
+            net[symbol] = net.get(symbol, 0.0) + side * qty
+
+    notes, rows, value_of, noted = [], [], {}, set()
+    for rec in trades.to_dict("records"):
+        symbol = _text(rec, "symbol")
+        buy = not _text(rec, "buySell").upper().startswith("S")
+        netcash = _field(rec, "netCash")
+        row = {
+            "tradeDate": _text(rec, "tradeDate") or _text(rec, "dateTime").split(";")[0],
+            "symbol": symbol,
+            "buySell": _text(rec, "buySell"),
+            "quantity": _field(rec, "quantity"),
+            "tradePrice": _field(rec, "tradePrice"),
+            "fifoPnlRealized": _field(rec, "fifoPnlRealized"),
+            "total_cost": -netcash if buy and netcash is not None else None,
+            "coupons_collected": coupons.get(symbol, 0.0),
+            "current_value": None,
+            "pnl": None,
+        }
+
+        hit = None
+        if symbol:
+            try:
+                coupon, redeem = parse_symbol(symbol)
+            except (ValueError, IndexError, ZeroDivisionError):
+                coupon = redeem = None
+            if coupon is not None:
+                hit = by_key.get((redeem, round(coupon, 6)))
+        if hit is None:
+            if symbol and symbol not in noted:
+                noted.add(symbol)
+                notes.append(
+                    f"trades: {symbol}: no match in the feed — current value and PnL left blank"
+                )
+            rows.append(row)
+            continue
+
+        if symbol not in value_of:
+            price_row, bond = hit
+            clean = float(price_row["clean_price"])
+            schedule = bond.schedule(settle)
+            ex = bond.ex_dividend_date
+            ex = dt.date.fromisoformat(str(ex)) if ex else None
+            per_100 = clean + accrued(float(price_row["coupon_pct"]), schedule, settle, ex)
+            value_of[symbol] = per_100 * net.get(symbol, 0.0) / 100
+        row["current_value"] = value_of[symbol]
+        if buy and row["total_cost"] is not None and net.get(symbol, 0.0):
+            row["pnl"] = value_of[symbol] - row["total_cost"]
+        rows.append(row)
+
+    if rows:
+        symbols = {r["symbol"] for r in rows}
+        open_symbols = {s for s in symbols if net.get(s, 0.0)}
+        total_cost = sum(
+            r["total_cost"]
+            for r in rows
+            if r["total_cost"] is not None and r["symbol"] in open_symbols
+        )
+        value = sum(value_of.get(s, 0.0) for s in open_symbols)
+        rows.append(
+            {
+                "tradeDate": "",
+                "symbol": "TOTAL",
+                "buySell": "",
+                "quantity": sum(net.get(s, 0.0) for s in open_symbols),
+                "tradePrice": None,
+                "fifoPnlRealized": sum(
+                    r["fifoPnlRealized"] for r in rows if r["fifoPnlRealized"] is not None
+                ),
+                "total_cost": total_cost,
+                "coupons_collected": sum(coupons.get(s, 0.0) for s in open_symbols),
+                "current_value": value,
+                "pnl": value - total_cost,
+            }
+        )
+    return pd.DataFrame(rows, columns=TRADE_REPORT_COLUMNS), notes
+
+
 def positions_report(positions, cash, prices, bonds, settle):
     """One row per held bond: notional, cost, market value, coupons, PnL.
 
@@ -591,12 +758,26 @@ def positions_report(positions, cash, prices, bonds, settle):
     return df, notes
 
 
-def write_positions_report(df, notes, meta, path):
+def ledger_section(title, frame, columns):
+    """[heading, table] for a ledger frame, or [] when it carries no rows."""
+    if frame is None or frame.empty:
+        return []
+    present = [c for c in columns if c in frame.columns]
+    return [
+        f"<h2>{title}</h2>",
+        report_html.table(
+            frame[present], float_format=lambda x: f"{x:,.2f}", na_rep=""
+        ),
+    ]
+
+
+def write_positions_report(df, notes, meta, path, trades=None, cash=None):
     """Write the positions report page to `path`: title with the run date.
 
     The page carries the meta line (cached vs fetched, statement report date,
-    feed date, settlement), the positions table, the notes as footnotes and
-    the one-line PnL definition. Returns the path.
+    feed date, settlement), the positions table, the trades and cash ledgers
+    (one section each, only while the ledger holds rows), the notes as
+    footnotes and the one-line PnL definition. Returns the path.
     """
     source = meta["source"]
     line = (
@@ -610,6 +791,10 @@ def write_positions_report(df, notes, meta, path):
             f'<p class="meta">{line}</p>',
             "<h2>positions</h2>",
             report_html.table(df, float_format=lambda x: f"{x:,.2f}"),
+        ]
+        + ledger_section("trades", trades, TRADE_REPORT_COLUMNS)
+        + ledger_section("cash", cash, CASH_REPORT_COLUMNS)
+        + [
             "<h2>notes</h2>",
             "<ul>" + "".join(f"<li>{note}</li>" for note in notes) + "</ul>",
             (
@@ -663,12 +848,17 @@ def main():
     prices, bonds = load_data()
     feed_day = as_naive(prices["as_of"].iloc[0]).date()
     settle = next_business_day(feed_day)
-    df, notes = positions_report(positions, read_cash_ledger(), prices, bonds, settle)
+    cash = read_cash_ledger()
+    df, notes = positions_report(positions, cash, prices, bonds, settle)
+    trades, trade_notes = trades_report(read_trade_ledger(), cash, prices, bonds, settle)
+    notes += trade_notes
     write_positions_report(
         df,
         notes,
         {"run": today, "source": source, "feed": feed_day, "settle": settle},
         positions_report_file(today),
+        trades=trades,
+        cash=cash,
     )
     print(path)
 
