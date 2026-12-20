@@ -1,30 +1,24 @@
 """Fetch daily historical gilt prices from giltsyield.com for all live conventional gilts.
 
+Library half of the old `history` command, now called by historical_report.py:
+`python -m bond_management historical-report` fetches or tops up
+screens/history/all_gilts_history.csv through fetch_all_historical_prices().
+
 Existing CSVs are merged, not overwritten: rows absent from the new download are kept,
 rows present in both are compared (a warning is printed for any that differ, and the
 new download wins for those dates), and only then are new rows added.
-
-Usage as CLI via script:
-    python bond_management/scripts/fetch_history.py --start-date 1Jan2026 --test
-    python bond_management/scripts/fetch_history.py --start-date 1Jan2026 --ticker T27A
-    python bond_management/scripts/fetch_history.py --start-date 1Jan2026
-
-Usage via package CLI:
-    python -m bond_management history --start-date 1Jan2026 --test
-    python -m bond_management history --start-date 1Jan2026
 """
 
-import argparse
 import datetime as dt
 import time
 from pathlib import Path
 
 import pandas as pd
 
-from bond_management import load_data
+from bond_management import SCREENS_DIR, load_data
 from bond_management.core.fetch_gilt_history import fetch_gilt_history
 
-OUT_DIR = Path("screens") / "history"
+OUT_DIR = SCREENS_DIR / "history"
 
 DATA_COLS = ["clean_price", "yield_pct"]
 
@@ -199,39 +193,3 @@ def fetch_all_historical_prices(
     print(f"\nDone! Combined data ({len(combined_df)} rows across {len(all_dfs)} gilts) written to {combined_file}")
 
     return combined_df
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(
-        description="Fetch daily price and yield history for live conventional gilts."
-    )
-    parser.add_argument(
-        "--ticker",
-        "-t",
-        required=True,
-        help="Gilt ticker symbol (e.g. T27A) or 'all' for all live conventional gilts",
-    )
-    parser.add_argument(
-        "--start-date", "-s", default="2026-01-01", help="Start date e.g. '1Jan2026' or '2026-01-01'"
-    )
-    parser.add_argument("--end-date", "-e", default=None, help="End date e.g. '2026-11-01'")
-    parser.add_argument(
-        "--test", action="store_true", help="Test mode: run on 1 example gilt before full run"
-    )
-    parser.add_argument(
-        "--out-dir", "-o", default=OUT_DIR, help="Output directory (default: screens/history)"
-    )
-
-    args = parser.parse_args(argv)
-
-    fetch_all_historical_prices(
-        ticker=args.ticker,
-        start_date=args.start_date,
-        end_date=args.end_date,
-        test=args.test,
-        out_dir=args.out_dir,
-    )
-
-
-if __name__ == "__main__":
-    main()

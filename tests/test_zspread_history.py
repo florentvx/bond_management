@@ -85,7 +85,7 @@ class TestCalibrateHistory:
         assert len(written) == 2
 
     def test_missing_history_file_raises(self, tmp_path):
-        with pytest.raises(FileNotFoundError, match="history --ticker all"):
+        with pytest.raises(FileNotFoundError, match="historical-report"):
             zspread_history.calibrate_history(
                 history_path=tmp_path / "absent.csv",
                 out_file=tmp_path / "out.csv",

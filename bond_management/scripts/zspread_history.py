@@ -16,11 +16,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from bond_management import load_data
+from bond_management import SCREENS_DIR, load_data
 from bond_management.core.dates import next_business_day
 from bond_management.core.zspread import DEFAULT_TENORS, fit
 
-SCREENS_DIR = Path("screens")
 HISTORY_FILE = SCREENS_DIR / "history" / "all_gilts_history.csv"
 OUT_FILE = SCREENS_DIR / "zspread_history.csv"
 
@@ -55,7 +54,8 @@ def calibrate_history(
     """Calibrate pillar z-spreads for every date in history_path using parallel processing."""
     if not history_path.exists():
         raise FileNotFoundError(
-            f"{history_path} not found. Please run 'python -m bond_management history --ticker all' first."
+            f"{history_path} not found. Please run 'python -m bond_management "
+            "historical-report' first."
         )
 
     history_df = pd.read_csv(history_path)

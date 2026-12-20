@@ -1,29 +1,20 @@
 """`python -m bond_management` from the repo root — the report scripts.
 
-    python -m bond_management          load both sources and print their heads
+    python -m bond_management          print this help
     python -m bond_management live-report  yield table + par-curve chart
                                        -> screens/live_report_YYYYMMDD.html
     python -m bond_management zhistory pillar z-spreads replayed over screens/history
                                        -> screens/zspread_history.csv
-    python -m bond_management history  fetch daily price/yield history for live conventional gilts
+    python -m bond_management historical-report [--no-fetch]
+                                       history fetch + recalibration + evolution
+                                       analytics -> screens/historical_report_YYYYMMDD.html
     python -m bond_management ibkr     IBKR Flex statement -> screens/ibkr_positions_*.csv
                                        + HTML positions report
 
-The live-report/zhistory/history/ibkr subcommands import the scripts in
-`bond_management.scripts`.
+The subcommands import the scripts in `bond_management.scripts`.
 """
 
 import argparse
-import sys
-
-from . import load_data
-from .core.bond import Bond
-
-
-def heads():
-    prices, bonds = load_data()
-    print(prices.head())
-    print(Bond.frame(bonds).head())
 
 
 def main(argv=None):
@@ -41,24 +32,14 @@ def main(argv=None):
         help="pillar z-spreads replayed over screens/history (screens/zspread_history.csv)",
     )
     parser_hist = sub.add_parser(
-        "history",
-        help="fetch historical prices for live conventional gilts (screens/history/*.csv)",
+        "historical-report",
+        help="history fetch + recalibration + evolution analytics "
+        "-> screens/historical_report_YYYYMMDD.html",
     )
     parser_hist.add_argument(
-        "--start-date", "-s", default="2026-01-01", help="Start date e.g. 1Jan2026 or 2026-01-01"
-    )
-    parser_hist.add_argument("--end-date", "-e", default=None, help="End date e.g. 2026-11-01")
-    parser_hist.add_argument(
-        "--ticker",
-        "-t",
-        required=True,
-        help="Gilt ticker symbol (e.g. T27A) or 'all' for all live conventional gilts",
-    )
-    parser_hist.add_argument(
-        "--test", action="store_true", help="Run on 1 example gilt before full run"
-    )
-    parser_hist.add_argument(
-        "--out-dir", "-o", default="screens/history", help="Output directory"
+        "--no-fetch",
+        action="store_true",
+        help="never touch the network: analyse whatever history is on disk",
     )
     sub.add_parser(
         "ibkr",
@@ -74,17 +55,16 @@ def main(argv=None):
         from .scripts import zspread_history
 
         zspread_history.main()
-    elif args.script == "history":
-        from .scripts import fetch_history
+    elif args.script == "historical-report":
+        from .scripts import historical_report
 
-        sub_args = sys.argv[2:] if argv is None else argv[1:]
-        fetch_history.main(sub_args)
+        historical_report.main(no_fetch=args.no_fetch)
     elif args.script == "ibkr":
         from .scripts import ibkr_api
 
         ibkr_api.main()
     else:
-        heads()
+        parser.print_help()
 
 
 if __name__ == "__main__":
