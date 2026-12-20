@@ -12,13 +12,13 @@ z-spread curve calibrated on the priced population, weighted toward par so the
 tax-skewed low-coupon gilts don't drag it (`zspread.py`).
 Still to come: the rest of the portfolio layer (position tracking, P&L, trade decisions).
 
-## Active plan (executed)
+## `ibkr` rework plan (executed; plan file deleted)
 
-**`~\.local\share\opencode\plans\sniffy-honking-squid.md`** (i.e.
-`C:\Users\flore\.local\share\opencode\plans\sniffy-honking-squid.md`) — the
-approved plan for the `ibkr` command rework (raw positions cache +
-HTML positions report, cash ledger, parked zero-coupon table), now fully
-implemented and documented above. It stays the reference for the `ibkr`
+The approved plan for the `ibkr` command rework (raw positions cache +
+HTML positions report, cash ledger, parked zero-coupon table) is fully
+implemented and documented above; its plan file
+(`~\.local\share\opencode\plans\sniffy-honking-squid.md`) has been deleted
+after execution. This AGENTS.md section is the reference for the `ibkr`
 surface: consult it before touching `bond_management/scripts/ibkr_api.py`,
 `__main__.py`, `AGENTS.md` docs, or `tests/test_ibkr_api.py`.
 
@@ -43,146 +43,73 @@ Both gates are green: `.venv/Scripts/python -m pytest -q` + `ruff check .`.
 - [x] 10. AGENTS.md accuracy pass (API name, dependency roles, cache-validation note)
 - [x] 11. Delete `FULL_REVIEW.md` once everything is green
 
-## Command consolidation plan (phase 1 done)
+## Command consolidation plan (executed; plan file deleted)
 
-Approved plan. Phase 1 (`live-report`) is executed; phases 2–6 are pending,
-partly superseded by the `alt-history` → `zhistory` rename below.
+The approved plan for the command consolidation (phases 1-6) is fully
+implemented; its plan file (`~/.local/share/opencode/plans/command-consolidation.md`)
+has been deleted after execution, like the ibkr plan. This section is the
+reference for the command surface: consult it before touching
+`bond_management/__main__.py`, the report scripts, or the report tests.
 
-**Executed after phase 1 — `alt-history` renamed to `zhistory`:** the history
-replay *is* `zhistory` now (`scripts/zspread_history.py`, cut-pasted from
-`core/zspread_history_alt.py`, which is deleted). The old cached-snapshot
-replay (`scripts/zspread_history.py` over `gilts_*.csv` + its tests) is gone;
-the output is `screens/zspread_history.csv` (the `_alt` suffix and the
-alt-vs-original comparison are gone); `alt-history` is no longer a subcommand.
-The `gilts_*.csv` snapshot batch keeps running unchanged but is now
-**secondary** — its concept is an *intraday snapshot*, not a daily close
-(wording only, behaviour untouched).
-
-Target CLI surface — reports are self-contained HTML written to `screens/`,
-no clipboard, no auto-open:
+**Report commands** are self-contained HTML (or CSV) written to `screens/`, no
+clipboard, no auto-open; `__main__.py` dispatches to `bond_management.scripts`:
 
 ```bash
 python -m bond_management                      # prints help (heads() gone)
 python -m bond_management live-report          # yield table + par-curve chart -> screens/live_report_YYYYMMDD.html
 python -m bond_management zhistory             # pillar z-spreads over screens/history -> screens/zspread_history.csv
 python -m bond_management historical-report [--no-fetch]
-                                               # evolution analytics + history fetch absorption
+                                               # history fetch + recalibration + evolution analytics
                                                # -> screens/historical_report_YYYYMMDD.html
 python -m bond_management ibkr                 # positions cache + HTML positions report (no clipboard)
 ```
 
-Deleted so far: `table`, `graph` (merged into `live-report`), `alt-history`
-(renamed to `zhistory`), and `zhistory`'s cached-snapshot replay (replaced by
-the history replay). Still to delete: `history` (absorbed by
-`historical-report`) and the bare-run `heads()`. (Note: the replay reads
-giltsyield.com history in `screens/history/all_gilts_history.csv` — same
-source as the live feed, not an exchange/LSE feed.)
+Superseded and deleted along the way: `table` and `graph` (merged into
+`live-report`), `alt-history` (renamed to `zhistory`), `zhistory`'s old
+cached-snapshot replay (replaced by the history replay), `history` (absorbed
+by `historical-report`), the bare-run `heads()`,
+`core/plot_yield_curve_evolution.py` (folded into `historical_report.py`) and
+`fetch_history.py`'s argparse CLI (it is library code now). The `gilts_*.csv`
+snapshot batch keeps running unchanged but is **secondary** - its concept is
+an *intraday snapshot*, not a daily close (wording only, behaviour untouched).
+(Note: the replay reads giltsyield.com history in
+`screens/history/all_gilts_history.csv` - same source as the live feed, not an
+exchange/LSE feed.)
 
-### Phase 1 — `live-report` (merges table + graph) — done
+What the pieces do:
 
-1. `scripts/yield_table.py` → library only: extract
-   `build_table(prices, bonds, settle) -> DataFrame`; delete `main()`, the
-   `to_clipboard()` call, and `__main__`. (Also gained `diff_stats()` for the
-   report's diff-bp summary.)
-2. `scripts/generate_graph.py` keeps its plotting functions (`par_curve`,
-   `gilt_yields`, `plot`, ...); split `main()` into a `build()` returning the
-   figure + fit summary; drop `plt.show()` and `__main__`. Still writes
-   `screens/par_yield_curve_YYYYMMDD.png`, also embedded in the HTML as base64.
-3. New `scripts/report_html.py` — shared renderer: page shell (inline CSS),
-   `DataFrame.to_html` wrapper, PNG→base64 helper. Stdlib only (it never
-   imports pandas itself; it wraps whatever DataFrame it is handed).
-4. New `scripts/live_report.py` — `load_data()` → `zspread.fit` → table →
-   chart → one self-contained HTML: header (feed/T+1 dates), fit summary
-   (8 pillars, residual median/max, lightest weights), par-curve image, yield
-   table + diff-bp stats (median/max/within-0.5bp/worst-4). No clipboard,
-   no `plt.show()`.
+- `scripts/live_report.py` — `load_data()` → `zspread.fit` → yield table +
+  fit summary + par-curve chart → one HTML (via `yield_table.build_table` /
+  `diff_stats` and `generate_graph.build`).
+- `scripts/zspread_history.py` — `calibrate_history()` replays `zspread.fit`
+  over `screens/history/*.csv` (ProcessPool) → `screens/zspread_history.csv`.
+- `scripts/historical_report.py` — `ensure_history()` (absent → full fetch,
+  stale vs `feed_date()` → incremental from `max(date)+1`, `--no-fetch`
+  offline, network failure with a file on disk warns and carries on)→
+  `zspread_history.calibrate_history()` → in-memory filter at
+  `ANALYSIS_START` = 2026-03-01 → `sample_dates()` / `build_analytics()`
+  (vol vector + correlation matrix) / `plot_evolution()` (title spans the
+  frame's dates, PNG at `screens/yield_curve_evolution.png`)→
+  `screens/historical_report_YYYYMMDD.html`. The history CSV is never
+  rewritten by the analysis.
+- `scripts/fetch_history.py` — merge/fetch library for the above (no CLI).
+- `scripts/report_html.py` — shared page shell, DataFrame table, PNG→base64.
+- `SCREENS_DIR` — one absolute `Path(__file__).resolve().parents[1] / "screens"`
+  in `bond_management/__init__.py`; every command resolves `screens/` from the
+  repo root and works from any cwd. `ibkr_api` keeps module-level `SCREENS` /
+  `OUT_FILE` / `CASH_FILE` and resolves `update_history` /
+  `update_cash_history`'s `path` at call time, so tests can repoint them
+  (`patch_screens` instead of `monkeypatch.chdir`).
 
-Pulled forward from later phases (needed for a coherent CLI/tests): the
-`live-report` subcommand is already wired into `__main__.py` (replacing the
-`table`/`graph` dispatches — phase 3 item 11's `__main__.py` rewrite is partly
-done: `heads()` and the other subcommands are untouched), and the `test_main.py`
-dispatch rewrite plus the skip-missing-bond move to a `build_table` test and
-the new `test_live_report.py` are in (phase 4 items 12–13, except the
-no-subcommand→help change; `test_report_html.py` added too).
-
-### Phase 2 — `historical-report` (renamed alt-history)
-
-Superseded in part by the `alt-history` → `zhistory` rename above: item 5's
-move already happened (module at `scripts/zspread_history.py`, output
-`screens/zspread_history.csv`), the alt-vs-original diff of item 8 is gone,
-and `zhistory` covers the plain replay. What remains if `historical-report`
-still goes ahead: items 6–7 and 9 (evolution analytics, fetch absorption,
-HTML shell).
-
-5. Move `core/zspread_history_alt.py` → `scripts/historical_report.py`
-   (calibration, ProcessPool, `zspread_history_alt.csv` output kept); delete
-   the core module.
-6. Fold in `core/plot_yield_curve_evolution.py`, then delete it — filter dates
-   **in memory only** (never rewrite `zspread_history_alt.csv`), sample dates
-   and plot title dynamic instead of hardcoded "March – October 2026".
-7. Absorb the `history` fetcher: absent
-   `screens/history/all_gilts_history.csv` → full fetch from the default
-   start; stale (`max(date) < feed_date()`) → incremental fetch from
-   `max(date)+1` via `fetch_all_historical_prices(ticker="all", ...)` merge
-   logic; `--no-fetch` for offline. Network failure with existing data warns
-   and uses what's on disk.
-8. HTML: z-spread pillar history table, evolution chart (base64), vol vector +
-   correlation matrix, alt-vs-original diff only if legacy
-   `screens/zspread_history.csv` exists (it stops being regenerated but stays
-   valid for its common dates).
-9. `scripts/fetch_history.py` keeps merge/fetch functions (library for step 7)
-   but loses argparse `main()` and `__main__`.
-
-### Phase 3 — deletions
-
-Item 11 is partly done already (the `live-report` subparser and docstring are
-in; `heads()` and the other subcommands are not yet touched).
-
-10. `scripts/zspread_history.py` + `tests/test_zspread_history.py`
-    (zhistory's cached-snapshot replay is redundant) — **done**: both deleted
-    and `scripts/zspread_history.py` recreated as the history replay; the new
-    `tests/test_zspread_history.py` covers that replay.
-11. `__main__.py`: subparsers `live-report`, `historical-report`
-    (`--no-fetch`), `ibkr`; remove `heads()`/`load_data`; no-subcommand →
-    `parser.print_help()`; update the module docstring.
-
-### Phase 4 — tests
-
-Items 12–13 are largely done already (see the Phase 1 note); 14–15 remain.
-
-12. Rewrite `tests/test_main.py` dispatch tests for the three commands;
-    no-subcommand → help; unknown → exit 2; move the skip-missing-bond
-    assertion to a `build_table` test.
-13. New `tests/test_live_report.py`: monkeypatched `load_data` + fixtures →
-    HTML written, contains table rows + base64 `<img>`, never calls
-    `to_clipboard`.
-14. New `tests/test_historical_report.py`: fixture history CSV, monkeypatched
-    fetch (offline) → HTML + `zspread_history_alt.csv` written; regression:
-    input history CSV byte-identical after the run; `--no-fetch` skips the
-    fetcher.
-15. Keep `test_generate_graph.py`, `test_fetch_history.py`,
-    `test_ibkr_api.py` as-is.
-
-### Phase 5 — remaining findings
-
-16. Stale docstring: `core/dmo.py:7` "repo-root `dmo.py` executable" →
-    `python bond_management/core/dmo.py`.
-17. cwd-dependent `screens/`: one absolute
-    `SCREENS_DIR = Path(__file__).resolve().parents[1] / "screens"` in
-    `bond_management/__init__.py`, used as the default in `__init__`,
-    `dmo.py`, `ibkr_api.py`, `fetch_history.py` and both report scripts —
-    commands work from any cwd; tests keep passing explicit tmp paths.
-
-### Phase 6 — docs + gates
-
-18. AGENTS.md accuracy pass for the new command surface (Running, Layout,
-    Conventions: no current command copies to the clipboard) — done alongside
-    phase 1 for the `live-report` surface; re-check once phases 2–5 land.
-19. Gates green: `.venv/Scripts/python -m pytest -q` + `ruff check .`.
+Tests: `test_main.py` (four-command dispatch, help on a bare run, exit 2 for
+unknown / `alt-history` / `history`), `test_live_report.py`,
+`test_historical_report.py` (offline fetch + calibration, byte-identical
+history CSV, analytics), `test_zspread_history.py`; `test_generate_graph.py`,
+`test_fetch_history.py` and `test_ibkr_api.py` — kept, except for the `patch_screens` change above.
 
 Not touched by this plan: `dmo.py` CLI, `fetch_gilt_history.py` CLI,
-pricing/zspread core, `screens/` cache contents. (`ibkr` was reworked
-separately under the active ibkr plan above.)
+pricing/zspread core behaviour, `screens/` cache contents. (`ibkr` was
+reworked separately under the ibkr plan above.)
 
 ## Layout
 
@@ -194,24 +121,26 @@ Standard installable package layout (repo root ≠ package):
 - `bond_management/` — the importable package:
   - `__init__.py` — entry point and data-loading orchestration. Public API
     (`__all__`): `load_data(out_dir="screens") -> (prices_df, list[Bond])`,
-    `load_gilt_prices`, `scrape_gilts`, `cached_prices`, `feed_date`, `num`, `Bond`.
-  - `__main__.py` — CLI entry point: `python -m bond_management` prints the heads of
-    both sources, `python -m bond_management live-report` writes the self-contained
-    live report (`screens/live_report_YYYYMMDD.html`; it replaced the `table` and
-    `graph` subcommands), `python -m bond_management zhistory` the pillar z-spread
-    history replayed over `screens/history/*.csv` (`screens/zspread_history.csv`;
-    it replaced `alt-history` and the old cached-snapshot replay),
-    `python -m bond_management history` the historical price fetch,
-    `python -m bond_management ibkr` the IBKR positions screen (raw positions
-    cache + HTML positions report; argparse subcommands dispatching to
-    `bond_management.scripts`; heads works anywhere).
+    `load_gilt_prices`, `scrape_gilts`, `cached_prices`, `feed_date`, `num`,
+    `Bond`, `SCREENS_DIR` (the absolute `screens/` path every command uses).
+  - `__main__.py` — CLI entry point: argparse subcommands dispatching to
+    `bond_management.scripts`; `python -m bond_management` on its own prints
+    the help (exit 0), an unknown subcommand exits 2. The subcommands:
+    `live-report` writes the self-contained live report
+    (`screens/live_report_YYYYMMDD.html`; it replaced `table` and `graph`),
+    `zhistory` the pillar z-spread history replayed over `screens/history/*.csv`
+    (`screens/zspread_history.csv`; it replaced `alt-history` and the old
+    cached-snapshot replay), `historical-report [--no-fetch]` the full history
+    pipeline (`screens/historical_report_YYYYMMDD.html`; it replaced
+    `history`), `ibkr` the IBKR positions screen (raw positions cache + HTML
+    positions report).
   - `core/` — domain models, pricing analytics, curve calibration, date logic, and utilities:
     - `bond.py` — `Bond` class: every D1A field per gilt (isin, market, indexation_lag, section, dates, amounts, base RPI, ...).
     - `pricing.py` — gilt cashflows and analytics (conventional gilts): coupon schedule, ICMA accrued, price/yield, duration, convexity.
     - `zspread.py` — z-spread curve over benchmark tenors, Gauss-Newton par-weighted calibration.
     - `dates.py` — date utilities, bank holidays, close times, business day arithmetic.
     - `dmo.py` — UK DMO "Gilts in Issue" (report **D1A**) downloader + `.xls` parser (`python bond_management/core/dmo.py`).
-    - `fetch_gilt_history.py`, `plot_yield_curve_evolution.py`.
+    - `fetch_gilt_history.py` (library + its own `--ticker` CLI).
   - `scripts/` — report scripts run by `__main__.py`, plus their shared renderer:
     - `yield_table.py` — library: `build_table()` recalculates feed yields against the
       pricing engine, `diff_stats()` summarises the diff-bp column (no CLI of its own).
@@ -224,7 +153,13 @@ Standard installable package layout (repo root ≠ package):
       -> `screens/live_report_YYYYMMDD.html` (`python -m bond_management live-report`).
     - `zspread_history.py` — replays calibration over `screens/history/*.csv`
       (`python -m bond_management zhistory`).
-    - `fetch_history.py` — fetches historical prices for live conventional gilts.
+    - `fetch_history.py` — merge/fetch library for the above (no CLI).
+    - `historical_report.py` — the history pipeline: `ensure_history()` tops up
+      `screens/history/all_gilts_history.csv` (or skips it with `--no-fetch`),
+      recalibrates the pillar z-spreads, then writes the evolution chart
+      (`screens/yield_curve_evolution.png`) and the analytics page
+      -> `screens/historical_report_YYYYMMDD.html`
+      (`python -m bond_management historical-report`).
     - `ibkr_api.py` — IBKR Flex statement (credentials from env or the gitignored
       `secrets/ibkr.env`). Today's raw `OpenPosition` dump
       (`screens/ibkr_positions_YYYYMMDD.csv`) short-circuits the IBKR request;
@@ -235,7 +170,11 @@ Standard installable package layout (repo root ≠ package):
       `screens/ibkr_positions_report_YYYYMMDD.html` against the fresh feed:
       one row per held bond (notional, cost, clean price, accrued, coupons
       collected, PnL = (clean + accrued) × notional/100 − cost + coupons),
-      footnotes for what could not be priced or costed, no clipboard. The
+      the trade ledger enriched by `trades_report` (trade date, total cost,
+      coupons received, current value, PnL — its TOTAL row is the open
+      portfolio if sold), the cash ledger as downloaded (sections only while
+      they hold rows), footnotes for what could not be priced or costed, no
+      clipboard. The
       zero-coupon table (`zero_coupon_table`, `show`) is parked — kept with
       its tests, not called.
 - `screens/` — **gitignored** local data cache: `gilts_YYYYMMDD.csv` (intraday
@@ -244,10 +183,11 @@ Standard installable package layout (repo root ≠ package):
   `ibkr_cash.csv`), the daily raw-positions cache (`ibkr_positions_YYYYMMDD.csv`),
   plus generated output
   (`par_yield_curve_YYYYMMDD.png`, `live_report_YYYYMMDD.html`,
+  `historical_report_YYYYMMDD.html`, `yield_curve_evolution.png`,
   `ibkr_positions_report_YYYYMMDD.html`, `zspread_history.csv`). A fresh clone starts
   empty and downloads on first run. Do not delete casually; `load_data()` makes live
-  network calls and writes here (path is relative to the current working directory —
-  run from the repo root).
+  network calls and writes here (path is absolute — every command resolves it
+  from the repo root, so any cwd works).
 - `tests/` — offline pytest suite (network monkeypatched, temp dirs for caches). Run with
   `.venv/Scripts/python -m pytest -q` from the repo root. `tests/fixtures/` holds committed
   snapshots (a Friday-close feed CSV + the inventory fields extracted from a D1A workbook)
@@ -280,7 +220,7 @@ the price feed.
 # once after a fresh clone (editable install makes `import bond_management` resolve)
 pip install -e .
 
-# load both sources (cached; refreshes stale data) and print heads
+# prints the help (a bare run no longer loads data)
 python -m bond_management
 
 # DMO inventory only (today's COB, or latest published)
@@ -291,11 +231,15 @@ python bond_management/core/dmo.py --force   # ignore the cache, hit DMO again
 # self-contained live report: yield table + fit summary + par-curve chart
 python -m bond_management live-report   # -> screens/live_report_YYYYMMDD.html
 
-# refresh screens/history/*.csv from giltsyield.com (merges with existing rows)
-python -m bond_management history --ticker all --start-date 1Jan2026
-
 # pillar z-spreads replayed over screens/history/*.csv -> screens/zspread_history.csv
 python -m bond_management zhistory   # or: python bond_management/scripts/zspread_history.py
+
+# full history pipeline: top up screens/history/*.csv from giltsyield.com
+# (absent -> full fetch, stale -> incremental; --no-fetch never touches the
+# network), recalibrate the pillar z-spreads, then write the evolution chart
+# and the analytics page -> screens/historical_report_YYYYMMDD.html
+python -m bond_management historical-report
+python -m bond_management historical-report --no-fetch
 
 # IBKR Flex statement: reconcile screens/ibkr_trades.csv + screens/ibkr_cash.csv
 # and cache today's raw positions (delete screens/ibkr_positions_YYYYMMDD.csv to
@@ -325,8 +269,9 @@ Debug via VS Code "Python Debugger: Current File" (`.vscode/launch.json`).
   older than `dmo.MAX_AGE_DAYS` (31) or when a priced ISIN is missing; `force=True` /
   `--force` skips both caches. The snapshot batch is secondary now — the z-spread
   history comes from `zhistory` over `screens/history/*.csv`.
-- **Bot protection:** DMO requires `curl_cffi` Chrome impersonation — plain `requests`
-  gets a ShieldSquare CAPTCHA. Retries with linear backoff (`15 * attempt` s) on 403/429
+- **Bot protection:** DMO and IBKR Flex both require `curl_cffi` Chrome impersonation —
+  plain `requests` gets a ShieldSquare CAPTCHA (DMO) or an Akamai 403 Access Denied
+  page (IBKR). DMO retries with linear backoff (`15 * attempt` s) on 403/429
   or captcha pages; fresh session per retry.
 - **Errors:** expected conditions (COB not yet published, weekend, missing ISIN) print a
   message and degrade gracefully — a failed DMO refresh falls back to the newest cached
@@ -335,6 +280,8 @@ Debug via VS Code "Python Debugger: Current File" (`.vscode/launch.json`).
 - **Style:** module docstring = user documentation; `UPPER_CASE` module constants;
   small helper functions with one-line docstrings; `print()` for user-facing messages
   (no logging); plain stdlib + pandas, no type hints, no dataclasses/config files.
+- **Todos:** keep the todo list updated as you progress — call `todowrite` after each
+  step (mark completed, next in_progress) so the sidebar doesn't go stale.
 - **Clipboard:** no current command copies to the clipboard; reports write
   self-contained HTML to `screens/` instead (no `plt.show()`, no auto-open).
   The parked `ibkr.show()` would still copy if it were called.
@@ -392,10 +339,11 @@ Debug via VS Code "Python Debugger: Current File" (`.vscode/launch.json`).
 
 ## Dependencies (declared in `pyproject.toml`)
 
-Runtime: `pandas`, `requests` (price feed + IBKR), `beautifulsoup4` (price feed only),
-`curl_cffi` (DMO only — required for the package to import at all), `xlrd` (DMO only,
+Runtime: `pandas`, `requests` (price feed + gilt history), `beautifulsoup4` (price feed only),
+`curl_cffi` (DMO + IBKR Flex — required for the package to import at all; both gate
+bot protection, plain `requests` gets a CAPTCHA/403), `xlrd` (DMO only,
 legacy `.xls`), `numpy` (z-spread calibration + `ibkr_api`), `matplotlib`
-(`generate_graph.py` / `live_report.py` and `plot_yield_curve_evolution.py` only).
+(`generate_graph.py`, `live_report.py` and `historical_report.py` only).
 Optional extras: `test` = `pytest`,
 `lint` = `ruff`.
 
